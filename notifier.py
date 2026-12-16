@@ -1,12 +1,15 @@
-"""Game deal alerts: free games, record-low prices, big discounts.
+"""Game alerts: all giveaways, record-low prices and discounts.
 Data: GamerPower.com (giveaways) and CheapShark.com (prices, USD)."""
 import json, os, time, urllib.request
 from pathlib import Path
 
-TOPIC = os.environ["NTFY_TOPIC"]
-MIN_DISCOUNT = 75                      # percent, for the sales summary
-STORES = {"1": "Steam", "7": "GOG", "25": "Epic"}
-AGENT = "GameDealAlerts/1.0 (personal project)"
+TOPIC = os.environ["NTFY_TOPIC"].strip()
+MIN_DISCOUNT = 50      # percent; raise it if you get too many alerts
+PAGES = 10             # 60 most recently changed deals per page
+PER_MESSAGE = 8        # games in each alert, so nothing gets cut off
+MAX_MESSAGES = 6       # per list per run; the rest wait for the next run
+AGENT = "GameDealAlerts/2.0 (personal project)"
+API = "https://www.cheapshark.com/api/1.0"
 STATE = Path("seen.json")
 
 
@@ -26,79 +29,85 @@ def notify(title, message, link=None):
     if link:
         body["click"] = link
     call("https://ntfy.sh/", body)
-    time.sleep(1)
+    time.sleep(2)
 
 
-def free_games(seen):
-    data = call("https://www.gamerpower.com/api/giveaways?type=game")
-    if not isinstance(data, list):     # no active giveaways
+def giveaways(seen):
+    data = call("https://www.gamerpower.com/api/giveaways")
+    if not isinstance(data, list):      # nothing active
         return
     sent = 0
     for g in data:
         key = f"free:{g['id']}"
-        wanted = any(s in g["platforms"] for s in ("Steam", "Epic", "GOG"))
         if key in seen:
             seen[key] = time.time()
-        elif wanted and sent < 10:
-            notify(f"Free: {g['title']}",
+        elif sent < 15:
+            notify(f"Free {g['type']}: {g['title']}",
                    f"{g['platforms']}\nEnds: {g['end_date']}\nvia GamerPower.com",
                    g["open_giveaway_url"])
             seen[key] = time.time()
             sent += 1
 
 
+def send_list(title, items, seen):
+    for n in range(0, min(len(items), PER_MESSAGE * MAX_MESSAGES), PER_MESSAGE):
+        part = items[n:n + PER_MESSAGE]
+        notify(f"{title} ({len(part)})", "\n\n".join(text for _, text in part))
+        for key, _ in part:
+            seen[key] = time.time()
+
+
 def deals(seen):
-    found = []
-    for store in STORES:
-        found += call("https://www.cheapshark.com/api/1.0/deals"
-                      f"?storeID={store}&onSale=1&pageSize=25")
-        time.sleep(2)
+    stores = {s["storeID"]: s["storeName"] for s in call(f"{API}/stores")}
+    fresh = {}
+    for page in range(PAGES):
+        try:
+            found = call(f"{API}/deals?onSale=1&sortBy=Recent&pageSize=60&pageNumber={page}")
+        except Exception as e:          # keep what we already have
+            print(f"Stopped at page {page}: {e}")
+            break
+        for d in found:
+            key = f"deal:{d['gameID']}:{d['storeID']}:{d['salePrice']}"
+            if key in seen:
+                seen[key] = time.time()
+            elif float(d["savings"]) >= MIN_DISCOUNT:
+                fresh[key] = d
+        time.sleep(3)
 
-    fresh = []
-    for d in found:
-        key = f"deal:{d['gameID']}:{d['storeID']}:{d['salePrice']}"
-        if key in seen:
-            seen[key] = time.time()
-        else:
-            fresh.append((key, d))
+    batch = list(fresh.items())[:200]
+    record = {}
+    ids = list({d["gameID"] for _, d in batch})
+    for n in range(0, len(ids), 25):
+        try:
+            info = call(f"{API}/games?ids={','.join(ids[n:n + 25])}")
+        except Exception as e:
+            print(f"Price history lookup stopped: {e}")
+            break
+        for game_id, game in info.items():
+            record[game_id] = float(game["cheapestPriceEver"]["price"])
+        time.sleep(3)
 
-    batch = fresh[:25]                 # one lookup covers up to 25 games
-    if not batch:
-        return
-    ids = ",".join(sorted({d["gameID"] for _, d in batch}))
-    info = call(f"https://www.cheapshark.com/api/1.0/games?ids={ids}")
-
-    big, lows = [], 0
+    lows, others = [], []
     for key, d in batch:
-        price = float(d["salePrice"])
-        record = float(info[d["gameID"]]["cheapestPriceEver"]["price"])
-        line = (f"{d['title']}: ${price:.2f} on {STORES[d['storeID']]} "
-                f"({float(d['savings']):.0f}% off)")
-        link = f"https://www.cheapshark.com/redirect?dealID={d['dealID']}"
-        if price <= record:
-            if lows >= 5:
-                continue               # leave unseen, send next run
-            notify("Lowest recorded price", line, link)
-            lows += 1
-        elif float(d["savings"]) >= MIN_DISCOUNT:
-            big.append((key, line))
-            continue
-        seen[key] = time.time()
+        text = (f"{d['title']}: ${float(d['salePrice']):.2f} on "
+                f"{stores.get(d['storeID'], 'another store')} "
+                f"({float(d['savings']):.0f}% off)\n"
+                f"https://www.cheapshark.com/redirect?dealID={d['dealID']}")
+        best = record.get(d["gameID"])
+        is_low = best is not None and float(d["salePrice"]) <= best
+        (lows if is_low else others).append((key, text))
 
-    if big:
-        notify(f"{len(big)} big discounts", "\n".join(l for _, l in big[:10]),
-               "https://www.cheapshark.com")
-        for key, _ in big:
-            seen[key] = time.time()
+    send_list("Lowest recorded price", lows, seen)
+    send_list("Discounts", others, seen)
 
 
 def main():
     seen = json.loads(STATE.read_text()) if STATE.exists() else {}
     failed = False
-    for job in (free_games, deals):
+    for job in (giveaways, deals):
         try:
             job(seen)
-        except Exception as e:         # one source failing shouldn't stop the other
+        except Exception as e:          # one failing shouldn't stop the other
             print(f"{job.__name__} failed: {e}")
             failed = True
     cutoff = time.time() - 30 * 86400
